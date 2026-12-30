@@ -35,7 +35,7 @@ CREATE TABLE job_attempts (
     attempt_number  INT NOT NULL,
     fencing_token   BIGINT NOT NULL,
     worker_id       VARCHAR(100) NOT NULL,
-    status          VARCHAR(50) NO NULL,
+    status          VARCHAR(50) NOT NULL,
     error_message   TEXT,
     started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at     TIMESTAMPTZ,
