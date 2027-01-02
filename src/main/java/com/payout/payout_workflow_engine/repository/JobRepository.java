@@ -7,12 +7,15 @@ import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -62,6 +65,86 @@ public class JobRepository {
                 .orElseThrow(() -> new IllegalStateException(
                         "Job not found after idempotency conflict for key: " + job.idempotencyKey()
                 ));
+    }
+
+    @Transactional
+    public Optional<Job> claimNextJob(String workerId, Duration leaseDuration) {
+        String selectSql = """
+                SELECT * FROM jobs
+                WHERE status IN ('PENDING', 'RETRYABLE_FAILURE')
+                AND next_run_at <= NOW()
+                ORDER BY next_run_at ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+                """;
+
+        List<Job> candidates = jdbcTemplate.query(selectSql, this::mapRow);
+        if(candidates.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Job job = candidates.getFirst();
+        Instant now = Instant.now();
+        Instant leaseUntil = now.plus(leaseDuration);
+        int nextAttemptCount = job.attemptCount() +1;
+        long nextFencingToken = job.fencingToken() +1;
+
+        String updateJobSql = """
+                Update Jobs
+                SET status = 'CLAIMED',
+                locked_by = ?,
+                lease_until = ?,
+                attempt_count= ?,
+                fencing_token = ?,
+                updated_at = ?
+                WHERE id = ?
+                """;
+
+        jdbcTemplate.update(
+                updateJobSql,
+                workerId,
+                Timestamp.from(leaseUntil),
+                nextAttemptCount,
+                nextFencingToken,
+                Timestamp.from(now),
+                job.id()
+        );
+
+        String insertAttemptSql = """
+                INSERT INTO job_attempts (
+                     id, job_id, attempt_number, fencing_token, worker_id, status, started_at
+                )
+                VALUES(?,?,?,?,?,'STARTED', ?)
+                """;
+
+        jdbcTemplate.update(
+                insertAttemptSql,
+                UUID.randomUUID(),
+                job.id(),
+                nextAttemptCount,
+                nextFencingToken,
+                workerId,
+                Timestamp.from(now)
+        );
+
+        Job claimedJob = new Job(
+                job.id(),
+                job.idempotencyKey(),
+                job.tenantId(),
+                job.payload(),
+                JobStatus.CLAIMED,
+                nextAttemptCount,
+                job.maxAttempts(),
+                job.nextRunAt(),
+                leaseUntil,
+                workerId,
+                nextFencingToken,
+                job.lastError(),
+                job.createdAt(),
+                now
+        );
+
+        return Optional.of(claimedJob);
     }
 
     public Optional<Job> findById(UUID id) {
